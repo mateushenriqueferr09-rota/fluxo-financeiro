@@ -87,6 +87,47 @@ async function handleGoogleCallback(req, res, url) {
 }
 function handleAuthStatus(req, res) { const user = readSession(req); writeJson(res, 200, { authenticated: Boolean(user), user: user ? { name: user.name, email: user.email, picture: user.picture } : null }); }
 function handleLogout(req, res) { clearCookie(res, 'fluxo_google_session', cookieFlags(req)); writeJson(res, 200, { ok: true }); }
+function pdfText(value) { return String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\x20-\x7E]/g, ''); }
+function pdfMoney(value) { return `R$ ${Number(value || 0).toFixed(2).replace('.', ',')}`; }
+function makePdf(lines) {
+  const pages = [];
+  for (let i = 0; i < lines.length; i += 42) pages.push(lines.slice(i, i + 42));
+  if (!pages.length) pages.push([]);
+  const objects = [];
+  const pageIds = [];
+  const fontId = 3;
+  objects.push('<< /Type /Catalog /Pages 2 0 R >>');
+  objects.push('');
+  objects.push('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+  pages.forEach((pageLines, index) => {
+    const content = ['BT', '/F1 18 Tf', '50 790 Td', '(Fluxo - Relatorio financeiro) Tj', '/F1 10 Tf', '0 -28 Td'];
+    pageLines.forEach((line, lineIndex) => { if (lineIndex > 0) content.push('0 -17 Td'); content.push(`(${pdfText(line).replace(/[\\()]/g, '\\$&')}) Tj`); });
+    content.push('ET');
+    const contentId = objects.length + 1;
+    objects.push(`<< /Length ${Buffer.byteLength(content.join('\n'))} >>\nstream\n${content.join('\n')}\nendstream`);
+    const pageId = objects.length + 1;
+    pageIds.push(pageId);
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${contentId} 0 R >>`);
+  });
+  objects[1] = `<< /Type /Pages /Kids [${pageIds.map(id => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`;
+  let output = '%PDF-1.4\n';
+  const offsets = [0];
+  objects.forEach((object, index) => { offsets[index + 1] = Buffer.byteLength(output); output += `${index + 1} 0 obj\n${object}\nendobj\n`; });
+  const xref = Buffer.byteLength(output);
+  output += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.slice(1).map(offset => `${String(offset).padStart(10, '0')} 00000 n `).join('\n')}\ntrailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  return Buffer.from(output, 'binary');
+}
+async function handleReportPdf(req, res) {
+  let raw = '';
+  for await (const chunk of req) { raw += chunk; if (raw.length > 1_000_000) { writeJson(res, 413, { error: 'Relatorio muito grande.' }); return; } }
+  try {
+    const data = JSON.parse(raw || '{}');
+    const lines = [`Gerado em: ${pdfText(data.generatedAt || new Date().toLocaleDateString('pt-BR'))}`, '', `Receitas realizadas: ${pdfMoney(data.received)}`, `Despesas realizadas: ${pdfMoney(data.paid)}`, `Resultado financeiro: ${pdfMoney(data.balance)}`, `Valores em aberto: ${pdfMoney(data.open)}`, '', 'Lancamentos'];
+    (Array.isArray(data.entries) ? data.entries : []).forEach(entry => lines.push(`${pdfText(entry.date)} - ${pdfText(entry.title)} - ${entry.type === 'receber' ? 'Receber' : 'Pagar'} - ${pdfMoney(entry.amount)} - ${pdfText(entry.status)}`));
+    const pdf = makePdf(lines);
+    res.statusCode = 200; res.setHeader('Cache-Control', 'no-store'); res.setHeader('Content-Type', 'application/pdf'); res.setHeader('Content-Disposition', 'attachment; filename="relatorio-fluxo.pdf"'); res.setHeader('Content-Length', pdf.length); res.end(pdf);
+  } catch { writeJson(res, 400, { error: 'Nao foi possivel gerar o PDF.' }); }
+}
 
 createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
@@ -95,6 +136,7 @@ createServer(async (req, res) => {
   if (pathname === '/auth/google/callback' && req.method === 'GET') return handleGoogleCallback(req, res, url);
   if (pathname === '/auth/status' && req.method === 'GET') return handleAuthStatus(req, res);
   if (pathname === '/auth/logout' && (req.method === 'POST' || req.method === 'GET')) return handleLogout(req, res);
+  if (pathname === '/api/report.pdf' && req.method === 'POST') return handleReportPdf(req, res);
   if (pathname === '/manus-routes.json') { res.setHeader('Content-Type', types['.json']); res.end(await readFile(join(root, 'public/manus-routes.json'))); return; }
   const requested = normalize(join(root, pathname === '/' ? 'index.html' : pathname.slice(1)));
   let file = requested.startsWith(root) ? requested : join(root, 'index.html');

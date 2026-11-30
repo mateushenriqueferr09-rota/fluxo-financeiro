@@ -11,7 +11,7 @@
 
 ## Histórico e relatórios
 - [ ] Histórico reunindo entradas e saídas com tipo, valor, data, categoria e situação.
-- [ ] Resumo mensal com receitas, despesas, resultado e comparação entre meses, com exportação em PDF.
+- [x] Resumo mensal com receitas, despesas, resultado e comparação entre meses, com exportação direta em PDF.
 
 ## Persistência
 - [ ] Dados persistidos localmente no navegador e indicadores recalculados automaticamente sem servidor ou banco.
