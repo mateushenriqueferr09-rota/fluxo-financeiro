@@ -19,3 +19,8 @@
 - [x] Dados persistidos localmente no navegador e indicadores recalculados automaticamente sem servidor ou banco.
 - [x] Cadastro e login local com senha, sessão persistente e avatar do usuário.
 - [x] Isolamento dos lançamentos entre contas locais.
+
+## Banco de dados
+- [x] Banco MySQL gerenciado habilitado no projeto.
+- [x] Contas, autenticação, sessões e lançamentos persistidos no servidor com isolamento por usuário.
+- [x] Migração compatível dos dados locais existentes para o banco no primeiro login.

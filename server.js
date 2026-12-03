@@ -2,13 +2,17 @@ import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
+import mysql from 'mysql2/promise';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const port = Number(process.env.PORT || 3000);
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml' };
 const appRoutes = new Set(['/', '/lancamentos', '/historico', '/relatorios']);
 const sessionSecret = process.env.SESSION_SECRET || randomBytes(32).toString('hex');
+const scrypt = promisify(scryptCallback);
+let pool;
 
 function parseCookies(req) {
   return Object.fromEntries((req.headers.cookie || '').split(';').map(part => part.trim()).filter(Boolean).map(part => {
@@ -38,7 +42,7 @@ function signSession(user) {
   return `${payload}.${signature}`;
 }
 function readSession(req) {
-  const value = parseCookies(req).fluxo_google_session || '';
+  const value = parseCookies(req).fluxo_session || parseCookies(req).fluxo_google_session || '';
   const [payload, signature] = value.split('.');
   if (!payload || !signature) return null;
   const expected = createHmac('sha256', sessionSecret).update(payload).digest();
@@ -50,9 +54,176 @@ function readSession(req) {
     return data.user;
   } catch { return null; }
 }
+function dbPool() {
+  if (pool) return pool;
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL ausente');
+  const url = new URL(process.env.DATABASE_URL);
+  const ssl = url.searchParams.get('ssl');
+  pool = mysql.createPool({
+    host: url.hostname,
+    port: Number(url.port || 3306),
+    user: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+    database: decodeURIComponent(url.pathname.slice(1)),
+    ssl: ssl ? JSON.parse(ssl) : undefined,
+    waitForConnections: true,
+    connectionLimit: 8,
+    maxIdle: 4,
+    idleTimeout: 240000,
+    queueLimit: 0,
+    enableKeepAlive: true
+  });
+  return pool;
+}
+async function query(sql, values = []) { const [result] = await dbPool().execute(sql, values); return result; }
+async function initDb() {
+  await query(`CREATE TABLE IF NOT EXISTS fluxo_users (
+    id CHAR(36) NOT NULL PRIMARY KEY,
+    name VARCHAR(160) NOT NULL,
+    email VARCHAR(254) NOT NULL UNIQUE,
+    password_hash VARCHAR(255) NULL,
+    picture TEXT NULL,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await query(`CREATE TABLE IF NOT EXISTS fluxo_entries (
+    id CHAR(36) NOT NULL PRIMARY KEY,
+    user_id CHAR(36) NOT NULL,
+    type ENUM('pagar','receber') NOT NULL,
+    status ENUM('pendente','pago','recebido') NOT NULL DEFAULT 'pendente',
+    title VARCHAR(180) NOT NULL,
+    description VARCHAR(500) NOT NULL DEFAULT '',
+    amount DECIMAL(15,2) NOT NULL,
+    entry_date DATE NOT NULL,
+    category VARCHAR(80) NOT NULL DEFAULT 'Operacional',
+    method VARCHAR(80) NOT NULL DEFAULT 'Pix',
+    notes TEXT NOT NULL,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    CONSTRAINT fk_fluxo_entries_user FOREIGN KEY (user_id) REFERENCES fluxo_users(id) ON DELETE CASCADE,
+    INDEX idx_fluxo_entries_user_date (user_id, entry_date),
+    INDEX idx_fluxo_entries_user_status (user_id, status)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  console.log('Fluxo database ready');
+}
+const dbReady = initDb().catch(error => { console.error('Database initialization failed:', error.message); throw error; });
+
+function userFromRequest(req) { return readSession(req); }
+function userPayload(row) { return { id: row.id, name: row.name, email: row.email, picture: row.picture || '' }; }
+function serializeEntry(row) { return { id: row.id, type: row.type, status: row.status, title: row.title, description: row.description || '', amount: Number(row.amount), date: row.entry_date instanceof Date ? row.entry_date.toISOString().slice(0, 10) : String(row.entry_date).slice(0, 10), category: row.category, method: row.method, notes: row.notes || '' }; }
+function validEmail(email) { return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email); }
+function validEntry(data) { return data && ['pagar', 'receber'].includes(data.type) && Number.isFinite(Number(data.amount)) && Number(data.amount) > 0 && /^\d{4}-\d{2}-\d{2}$/.test(String(data.date || '')) && String(data.title || '').trim().length > 0; }
+async function hashPassword(password) { const salt = randomBytes(16); const derived = await scrypt(String(password), salt, 64); return `scrypt$${salt.toString('hex')}$${Buffer.from(derived).toString('hex')}`; }
+async function verifyPassword(password, stored) {
+  if (!stored) return false;
+  if (stored.startsWith('scrypt$')) {
+    const [, saltHex, hashHex] = stored.split('$');
+    const derived = await scrypt(String(password), Buffer.from(saltHex, 'hex'), 64);
+    const expected = Buffer.from(hashHex, 'hex');
+    return expected.length === derived.length && timingSafeEqual(expected, derived);
+  }
+  const legacy = createHash('sha256').update(String(password)).digest('hex');
+  return legacy === stored;
+}
+async function createUser({ id = randomUUID(), name, email, password, picture = '' }) {
+  const passwordHash = await hashPassword(password);
+  await query('INSERT INTO fluxo_users (id, name, email, password_hash, picture) VALUES (?, ?, ?, ?, ?)', [id, name.trim(), email.toLowerCase(), passwordHash, picture]);
+  return { id, name: name.trim(), email: email.toLowerCase(), picture: picture || '' };
+}
+async function loginUser(email, password) {
+  const rows = await query('SELECT id, name, email, password_hash, picture FROM fluxo_users WHERE email = ? LIMIT 1', [email.toLowerCase()]);
+  const row = rows[0];
+  if (!row || !(await verifyPassword(password, row.password_hash))) return null;
+  return userPayload(row);
+}
+async function setSession(res, req, user) { setCookie(res, 'fluxo_session', signSession(user), 7 * 24 * 60 * 60, cookieFlags(req)); }
+async function parseBody(req) {
+  let raw = '';
+  for await (const chunk of req) { raw += chunk; if (raw.length > 2_000_000) throw new Error('payload_too_large'); }
+  return JSON.parse(raw || '{}');
+}
+async function handleAuthStatus(req, res) {
+  const sessionUser = userFromRequest(req);
+  if (!sessionUser) return writeJson(res, 200, { authenticated: false, user: null, database: true });
+  const rows = await query('SELECT id, name, email, picture FROM fluxo_users WHERE id = ? LIMIT 1', [sessionUser.id]);
+  if (!rows[0]) return writeJson(res, 200, { authenticated: false, user: null, database: true });
+  writeJson(res, 200, { authenticated: true, user: userPayload(rows[0]), database: true });
+}
+async function handleRegister(req, res, body) {
+  const name = String(body.name || '').trim();
+  const email = String(body.email || '').trim().toLowerCase();
+  const password = String(body.password || '');
+  if (name.length < 2 || !validEmail(email) || password.length < 4) return writeJson(res, 400, { error: 'Informe nome, e-mail válido e senha com pelo menos 4 caracteres.' });
+  try {
+    const user = await createUser({ name, email, password });
+    await setSession(res, req, user);
+    writeJson(res, 201, { user });
+  } catch (error) { writeJson(res, error.code === 'ER_DUP_ENTRY' ? 409 : 500, { error: error.code === 'ER_DUP_ENTRY' ? 'Este e-mail já possui uma conta.' : 'Não foi possível criar a conta.' }); }
+}
+async function handleLogin(req, res, body) {
+  const email = String(body.email || '').trim().toLowerCase();
+  const password = String(body.password || '');
+  const user = await loginUser(email, password);
+  if (!user) return writeJson(res, 401, { error: 'E-mail ou senha incorretos.' });
+  await setSession(res, req, user);
+  writeJson(res, 200, { user });
+}
+async function handleImportLocal(req, res, body) {
+  const name = String(body.name || '').trim();
+  const email = String(body.email || '').trim().toLowerCase();
+  const password = String(body.password || '');
+  if (name.length < 2 || !validEmail(email) || password.length < 4 || !Array.isArray(body.entries)) return writeJson(res, 400, { error: 'Dados de migração inválidos.' });
+  try {
+    const user = await createUser({ name, email, password });
+    for (const item of body.entries.slice(0, 500)) {
+      if (!validEntry(item)) continue;
+      await query('INSERT IGNORE INTO fluxo_entries (id, user_id, type, status, title, description, amount, entry_date, category, method, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [String(item.id || randomUUID()), user.id, item.type, ['pendente', 'pago', 'recebido'].includes(item.status) ? item.status : 'pendente', String(item.title).slice(0, 180), String(item.description || '').slice(0, 500), Number(item.amount), item.date, String(item.category || 'Operacional').slice(0, 80), String(item.method || 'Pix').slice(0, 80), String(item.notes || '')]);
+    }
+    await setSession(res, req, user);
+    writeJson(res, 201, { user, migrated: true });
+  } catch (error) { writeJson(res, error.code === 'ER_DUP_ENTRY' ? 409 : 500, { error: error.code === 'ER_DUP_ENTRY' ? 'Esta conta já foi migrada.' : 'Não foi possível migrar os dados locais.' }); }
+}
+async function handleEntries(req, res) {
+  const user = userFromRequest(req);
+  if (!user) return writeJson(res, 401, { error: 'Não autenticado.' });
+  const rows = await query('SELECT id, type, status, title, description, amount, entry_date, category, method, notes FROM fluxo_entries WHERE user_id = ? ORDER BY entry_date DESC, created_at DESC', [user.id]);
+  writeJson(res, 200, { entries: rows.map(serializeEntry) });
+}
+async function handleCreateEntry(req, res, body) {
+  const user = userFromRequest(req);
+  if (!user) return writeJson(res, 401, { error: 'Não autenticado.' });
+  if (!validEntry(body)) return writeJson(res, 400, { error: 'Informe descrição, data e um valor positivo.' });
+  const id = randomUUID();
+  await query('INSERT INTO fluxo_entries (id, user_id, type, status, title, description, amount, entry_date, category, method, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [id, user.id, body.type, 'pendente', String(body.title).trim().slice(0, 180), String(body.description || '').slice(0, 500), Number(body.amount), body.date, String(body.category || 'Operacional').slice(0, 80), String(body.method || 'Pix').slice(0, 80), String(body.notes || '')]);
+  const rows = await query('SELECT id, type, status, title, description, amount, entry_date, category, method, notes FROM fluxo_entries WHERE id = ? AND user_id = ?', [id, user.id]);
+  writeJson(res, 201, { entry: serializeEntry(rows[0]) });
+}
+async function handleUpdateEntry(req, res, id, body) {
+  const user = userFromRequest(req);
+  if (!user) return writeJson(res, 401, { error: 'Não autenticado.' });
+  if (body.status && !['pendente', 'pago', 'recebido'].includes(body.status)) return writeJson(res, 400, { error: 'Status inválido.' });
+  if (body.type && !['pagar', 'receber'].includes(body.type)) return writeJson(res, 400, { error: 'Tipo inválido.' });
+  if (body.amount !== undefined && (!Number.isFinite(Number(body.amount)) || Number(body.amount) <= 0)) return writeJson(res, 400, { error: 'Valor inválido.' });
+  const fields = []; const values = [];
+  for (const [column, value] of [['type', body.type], ['status', body.status], ['title', body.title], ['description', body.description], ['amount', body.amount], ['entry_date', body.date], ['category', body.category], ['method', body.method], ['notes', body.notes]]) {
+    if (value !== undefined) { fields.push(`${column} = ?`); values.push(column === 'title' ? String(value).trim().slice(0, 180) : value); }
+  }
+  if (!fields.length) return writeJson(res, 400, { error: 'Nenhuma alteração informada.' });
+  values.push(id, user.id);
+  const result = await query(`UPDATE fluxo_entries SET ${fields.join(', ')} WHERE id = ? AND user_id = ?`, values);
+  if (!result.affectedRows) return writeJson(res, 404, { error: 'Lançamento não encontrado.' });
+  const rows = await query('SELECT id, type, status, title, description, amount, entry_date, category, method, notes FROM fluxo_entries WHERE id = ? AND user_id = ?', [id, user.id]);
+  writeJson(res, 200, { entry: serializeEntry(rows[0]) });
+}
+async function handleDeleteEntry(req, res, id) {
+  const user = userFromRequest(req);
+  if (!user) return writeJson(res, 401, { error: 'Não autenticado.' });
+  const result = await query('DELETE FROM fluxo_entries WHERE id = ? AND user_id = ?', [id, user.id]);
+  if (!result.affectedRows) return writeJson(res, 404, { error: 'Lançamento não encontrado.' });
+  writeJson(res, 200, { ok: true });
+}
 function googleConfigured() { return Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET); }
 function callbackUrl(req) { return `${publicOrigin(req)}/auth/google/callback`; }
-
 async function handleGoogleStart(req, res) {
   if (!googleConfigured()) { writeJson(res, 503, { error: 'Google OAuth ainda não foi configurado.' }); return; }
   const state = randomBytes(32).toString('base64url');
@@ -61,10 +232,7 @@ async function handleGoogleStart(req, res) {
   redirect(res, `https://accounts.google.com/o/oauth2/v2/auth?${params}`);
 }
 async function handleGoogleCallback(req, res, url) {
-  const flags = cookieFlags(req);
-  const cookies = parseCookies(req);
-  const state = url.searchParams.get('state') || '';
-  const savedState = cookies.fluxo_google_oauth_state || '';
+  const flags = cookieFlags(req); const cookies = parseCookies(req); const state = url.searchParams.get('state') || ''; const savedState = cookies.fluxo_google_oauth_state || '';
   clearCookie(res, 'fluxo_google_oauth_state', flags);
   if (!state || !savedState || state !== savedState) { redirect(res, '/?auth_error=state'); return; }
   if (url.searchParams.get('error')) { redirect(res, '/?auth_error=cancelled'); return; }
@@ -77,73 +245,46 @@ async function handleGoogleCallback(req, res, url) {
     const userResponse = await fetch('https://openidconnect.googleapis.com/v1/userinfo', { headers: { Authorization: `Bearer ${token.access_token}` } });
     const googleUser = await userResponse.json();
     if (!userResponse.ok || !googleUser.email) throw new Error('userinfo_failed');
-    const user = { id: googleUser.sub, name: googleUser.name || googleUser.email.split('@')[0], email: googleUser.email, picture: googleUser.picture || '' };
-    setCookie(res, 'fluxo_google_session', signSession(user), 7 * 24 * 60 * 60, flags);
+    await dbReady;
+    const existing = await query('SELECT id, name, email, picture FROM fluxo_users WHERE email = ? LIMIT 1', [googleUser.email.toLowerCase()]);
+    const user = existing[0] ? userPayload(existing[0]) : await createUser({ id: googleUser.sub, name: googleUser.name || googleUser.email.split('@')[0], email: googleUser.email, password: randomUUID(), picture: googleUser.picture || '' });
+    setCookie(res, 'fluxo_session', signSession(user), 7 * 24 * 60 * 60, flags);
     redirect(res, '/');
-  } catch (error) {
-    console.error('Google OAuth callback failed:', error.message);
-    redirect(res, '/?auth_error=exchange');
-  }
+  } catch (error) { console.error('Google OAuth callback failed:', error.message); redirect(res, '/?auth_error=exchange'); }
 }
-function handleAuthStatus(req, res) { const user = readSession(req); writeJson(res, 200, { authenticated: Boolean(user), user: user ? { name: user.name, email: user.email, picture: user.picture } : null }); }
-function handleLogout(req, res) { clearCookie(res, 'fluxo_google_session', cookieFlags(req)); writeJson(res, 200, { ok: true }); }
 function pdfText(value) { return String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\x20-\x7E]/g, ''); }
 function pdfMoney(value) { return `R$ ${Number(value || 0).toFixed(2).replace('.', ',')}`; }
 function makePdf(lines) {
-  const pages = [];
-  for (let i = 0; i < lines.length; i += 42) pages.push(lines.slice(i, i + 42));
-  if (!pages.length) pages.push([]);
-  const objects = [];
-  const pageIds = [];
-  const fontId = 3;
-  objects.push('<< /Type /Catalog /Pages 2 0 R >>');
-  objects.push('');
-  objects.push('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
-  pages.forEach((pageLines, index) => {
-    const content = ['BT', '/F1 18 Tf', '50 790 Td', '(Fluxo - Relatorio financeiro) Tj', '/F1 10 Tf', '0 -28 Td'];
-    pageLines.forEach((line, lineIndex) => { if (lineIndex > 0) content.push('0 -17 Td'); content.push(`(${pdfText(line).replace(/[\\()]/g, '\\$&')}) Tj`); });
-    content.push('ET');
-    const contentId = objects.length + 1;
-    objects.push(`<< /Length ${Buffer.byteLength(content.join('\n'))} >>\nstream\n${content.join('\n')}\nendstream`);
-    const pageId = objects.length + 1;
-    pageIds.push(pageId);
-    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${contentId} 0 R >>`);
-  });
-  objects[1] = `<< /Type /Pages /Kids [${pageIds.map(id => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`;
-  let output = '%PDF-1.4\n';
-  const offsets = [0];
-  objects.forEach((object, index) => { offsets[index + 1] = Buffer.byteLength(output); output += `${index + 1} 0 obj\n${object}\nendobj\n`; });
-  const xref = Buffer.byteLength(output);
-  output += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.slice(1).map(offset => `${String(offset).padStart(10, '0')} 00000 n `).join('\n')}\ntrailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
-  return Buffer.from(output, 'binary');
+  const pages = []; for (let i = 0; i < lines.length; i += 42) pages.push(lines.slice(i, i + 42)); if (!pages.length) pages.push([]);
+  const objects = []; const pageIds = []; const fontId = 3; objects.push('<< /Type /Catalog /Pages 2 0 R >>'); objects.push(''); objects.push('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+  pages.forEach((pageLines) => { const content = ['BT', '/F1 18 Tf', '50 790 Td', '(Fluxo - Relatorio financeiro) Tj', '/F1 10 Tf', '0 -28 Td']; pageLines.forEach((line, lineIndex) => { if (lineIndex > 0) content.push('0 -17 Td'); content.push(`(${pdfText(line).replace(/[\\()]/g, '\\$&')}) Tj`); }); content.push('ET'); const contentId = objects.length + 1; objects.push(`<< /Length ${Buffer.byteLength(content.join('\n'))} >>\nstream\n${content.join('\n')}\nendstream`); const pageId = objects.length + 1; pageIds.push(pageId); objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${contentId} 0 R >>`); });
+  objects[1] = `<< /Type /Pages /Kids [${pageIds.map(id => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`; let output = '%PDF-1.4\n'; const offsets = [0]; objects.forEach((object, index) => { offsets[index + 1] = Buffer.byteLength(output); output += `${index + 1} 0 obj\n${object}\nendobj\n`; }); const xref = Buffer.byteLength(output); output += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.slice(1).map(offset => `${String(offset).padStart(10, '0')} 00000 n `).join('\n')}\ntrailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`; return Buffer.from(output, 'binary');
 }
 async function handleReportPdf(req, res) {
-  let raw = '';
-  for await (const chunk of req) { raw += chunk; if (raw.length > 1_000_000) { writeJson(res, 413, { error: 'Relatorio muito grande.' }); return; } }
-  try {
-    const data = JSON.parse(raw || '{}');
-    const lines = [`Gerado em: ${pdfText(data.generatedAt || new Date().toLocaleDateString('pt-BR'))}`, '', `Receitas realizadas: ${pdfMoney(data.received)}`, `Despesas realizadas: ${pdfMoney(data.paid)}`, `Resultado financeiro: ${pdfMoney(data.balance)}`, `Valores em aberto: ${pdfMoney(data.open)}`, '', 'Lancamentos'];
-    (Array.isArray(data.entries) ? data.entries : []).forEach(entry => lines.push(`${pdfText(entry.date)} - ${pdfText(entry.title)} - ${entry.type === 'receber' ? 'Receber' : 'Pagar'} - ${pdfMoney(entry.amount)} - ${pdfText(entry.status)}`));
-    const pdf = makePdf(lines);
-    res.statusCode = 200; res.setHeader('Cache-Control', 'no-store'); res.setHeader('Content-Type', 'application/pdf'); res.setHeader('Content-Disposition', 'attachment; filename="relatorio-fluxo.pdf"'); res.setHeader('Content-Length', pdf.length); res.end(pdf);
-  } catch { writeJson(res, 400, { error: 'Nao foi possivel gerar o PDF.' }); }
+  const user = userFromRequest(req); if (!user) return writeJson(res, 401, { error: 'Não autenticado.' });
+  const data = await parseBody(req); const rows = await query('SELECT type, status, title, amount, entry_date FROM fluxo_entries WHERE user_id = ? ORDER BY entry_date DESC, created_at DESC', [user.id]);
+  const lines = [`Gerado em: ${pdfText(data.generatedAt || new Date().toLocaleDateString('pt-BR'))}`, '', `Receitas realizadas: ${pdfMoney(data.received)}`, `Despesas realizadas: ${pdfMoney(data.paid)}`, `Resultado financeiro: ${pdfMoney(data.balance)}`, `Valores em aberto: ${pdfMoney(data.open)}`, '', 'Lancamentos'];
+  rows.forEach(entry => lines.push(`${pdfText(entry.entry_date)} - ${pdfText(entry.title)} - ${entry.type === 'receber' ? 'Receber' : 'Pagar'} - ${pdfMoney(entry.amount)} - ${pdfText(entry.status)}`));
+  const pdf = makePdf(lines); res.statusCode = 200; res.setHeader('Cache-Control', 'no-store'); res.setHeader('Content-Type', 'application/pdf'); res.setHeader('Content-Disposition', 'attachment; filename="relatorio-fluxo.pdf"'); res.setHeader('Content-Length', pdf.length); res.end(pdf);
 }
-
-createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host}`);
-  const pathname = url.pathname;
+async function handleRequest(req, res) {
+  const url = new URL(req.url, `http://${req.headers.host}`); const pathname = url.pathname;
   if (pathname === '/auth/google/start' && req.method === 'GET') return handleGoogleStart(req, res);
   if (pathname === '/auth/google/callback' && req.method === 'GET') return handleGoogleCallback(req, res, url);
-  if (pathname === '/auth/status' && req.method === 'GET') return handleAuthStatus(req, res);
-  if (pathname === '/auth/logout' && (req.method === 'POST' || req.method === 'GET')) return handleLogout(req, res);
-  if (pathname === '/api/report.pdf' && req.method === 'POST') return handleReportPdf(req, res);
+  if (pathname === '/auth/status' && req.method === 'GET') { await dbReady; return handleAuthStatus(req, res); }
+  if (pathname === '/auth/logout' && (req.method === 'POST' || req.method === 'GET')) { const flags = cookieFlags(req); clearCookie(res, 'fluxo_session', flags); clearCookie(res, 'fluxo_google_session', flags); return writeJson(res, 200, { ok: true }); }
+  if (pathname === '/api/auth/register' && req.method === 'POST') { await dbReady; return handleRegister(req, res, await parseBody(req)); }
+  if (pathname === '/api/auth/login' && req.method === 'POST') { await dbReady; return handleLogin(req, res, await parseBody(req)); }
+  if (pathname === '/api/auth/import-local' && req.method === 'POST') { await dbReady; return handleImportLocal(req, res, await parseBody(req)); }
+  if (pathname === '/api/entries' && req.method === 'GET') { await dbReady; return handleEntries(req, res); }
+  if (pathname === '/api/entries' && req.method === 'POST') { await dbReady; return handleCreateEntry(req, res, await parseBody(req)); }
+  const entryMatch = pathname.match(/^\/api\/entries\/([a-f0-9-]{36})$/i);
+  if (entryMatch && req.method === 'PATCH') { await dbReady; return handleUpdateEntry(req, res, entryMatch[1], await parseBody(req)); }
+  if (entryMatch && req.method === 'DELETE') { await dbReady; return handleDeleteEntry(req, res, entryMatch[1]); }
+  if (pathname === '/api/report.pdf' && req.method === 'POST') { await dbReady; return handleReportPdf(req, res); }
   if (pathname === '/manus-routes.json') { res.setHeader('Content-Type', types['.json']); res.end(await readFile(join(root, 'public/manus-routes.json'))); return; }
-  const requested = normalize(join(root, pathname === '/' ? 'index.html' : pathname.slice(1)));
-  let file = requested.startsWith(root) ? requested : join(root, 'index.html');
-  try { const info = await stat(file); if (!info.isFile()) throw new Error('not file'); } catch {
-    if (appRoutes.has(pathname)) file = join(root, 'index.html');
-    else { res.statusCode = 404; res.setHeader('Content-Type', 'text/plain; charset=utf-8'); res.end('Not found'); return; }
-  }
-  res.setHeader('Content-Type', types[extname(file)] || 'application/octet-stream');
-  res.end(await readFile(file));
-}).listen(port, '0.0.0.0', () => console.log(`Fluxo running on ${port}`));
+  const requested = normalize(join(root, pathname === '/' ? 'index.html' : pathname.slice(1))); let file = requested.startsWith(root) ? requested : join(root, 'index.html');
+  try { const info = await stat(file); if (!info.isFile()) throw new Error('not file'); } catch { if (appRoutes.has(pathname)) file = join(root, 'index.html'); else { res.statusCode = 404; res.setHeader('Content-Type', 'text/plain; charset=utf-8'); res.end('Not found'); return; } }
+  res.setHeader('Content-Type', types[extname(file)] || 'application/octet-stream'); res.end(await readFile(file));
+}
+createServer((req, res) => handleRequest(req, res).catch(error => { console.error('Request failed:', error.message); if (!res.headersSent) writeJson(res, error.message === 'payload_too_large' ? 413 : 503, { error: 'Serviço temporariamente indisponível.' }); })).listen(port, '0.0.0.0', () => console.log(`Fluxo running on ${port}`));
