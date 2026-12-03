@@ -11,8 +11,7 @@
 - [x] Filtros e pesquisa por situação, tipo, nome ou descrição.
 - [x] Valores em formato brasileiro, validação de valor positivo e proteção de texto exibido.
 
-## Histórico e relatórios
-- [x] Histórico reunindo entradas e saídas com tipo, valor, data, categoria e situação.
+## Relatórios
 - [x] Resumo mensal com receitas, despesas, resultado e comparação entre meses, com exportação direta em PDF.
 
 ## Persistência e contas
