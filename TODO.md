@@ -24,3 +24,7 @@
 - [x] Banco MySQL gerenciado habilitado no projeto.
 - [x] Contas, autenticação, sessões e lançamentos persistidos no servidor com isolamento por usuário.
 - [x] Migração compatível dos dados locais existentes para o banco no primeiro login.
+
+## Detalhes e tendências
+- [x] Cartões “A receber” e “A pagar” clicáveis, com abertura de uma página detalhada mantendo o isolamento da conta autenticada.
+- [x] Página detalhada com valor em aberto, quantidade de pendências, seleção de ano, estado vazio e gráfico de linha mensal calculado a partir dos lançamentos reais do banco.
