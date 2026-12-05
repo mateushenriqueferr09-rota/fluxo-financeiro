@@ -7,6 +7,7 @@
 - [x] Resumo ampliado com saldo atual, saldo previsto, total a receber, total a pagar, total de dívidas, pagamentos pendentes, vencidos e próximos compromissos.
 - [x] Seção “Atenção financeira” com próximos vencimentos, itens vencidos e indicação de dias restantes ou atrasados, usando estados visuais distintos.
 - [x] Saldo atual preserva valores negativos e saldo previsto considera somente receitas a receber e despesas pendentes, sem duplicar valores já realizados.
+- [x] Seção “Gastos por mês” com cartões do mês atual e dos dois próximos meses, total de despesas, barra de progresso e valor pendente abaixo.
 
 ## Lançamentos financeiros
 - [x] Cadastro, edição, exclusão e mudança de status para contas a pagar e a receber.
@@ -37,4 +38,5 @@
 ## Validação da atualização financeira
 - [x] API validada com recorrência mensal de três ocorrências: geração correta, segunda consulta sem duplicação, cancelamento e preservação dos lançamentos gerados.
 - [x] Preview validado em desktop e mobile, incluindo cadastro, dashboard, formulário de recorrência, saldo previsto negativo, cards financeiros e alertas.
+- [x] Cartão mensal validado com despesa pendente real de teste, exibindo total e pendência no mês correto.
 - [x] Arquivos temporários de QA removidos do banco após os testes; artefatos de vídeo permanecem fora do commit.
