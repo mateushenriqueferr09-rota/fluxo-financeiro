@@ -9,7 +9,7 @@ import mysql from 'mysql2/promise';
 const root = fileURLToPath(new URL('.', import.meta.url));
 const port = Number(process.env.PORT || 3000);
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml' };
-const appRoutes = new Set(['/', '/lancamentos', '/historico', '/relatorios']);
+const appRoutes = new Set(['/', '/lancamentos', '/relatorios']);
 const sessionSecret = process.env.SESSION_SECRET || randomBytes(32).toString('hex');
 const scrypt = promisify(scryptCallback);
 let pool;
@@ -104,13 +104,77 @@ async function initDb() {
     INDEX idx_fluxo_entries_user_date (user_id, entry_date),
     INDEX idx_fluxo_entries_user_status (user_id, status)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await query(`CREATE TABLE IF NOT EXISTS fluxo_recurrences (
+    id CHAR(36) NOT NULL PRIMARY KEY,
+    user_id CHAR(36) NOT NULL,
+    frequency ENUM('semanal','mensal','anual') NOT NULL,
+    next_date DATE NOT NULL,
+    end_date DATE NULL,
+    max_occurrences INT NULL,
+    occurrence_count INT NOT NULL DEFAULT 1,
+    active TINYINT(1) NOT NULL DEFAULT 1,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    CONSTRAINT fk_fluxo_recurrences_user FOREIGN KEY (user_id) REFERENCES fluxo_users(id) ON DELETE CASCADE,
+    INDEX idx_fluxo_recurrences_next (user_id, active, next_date)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  for (const statement of [
+    'ALTER TABLE fluxo_entries ADD COLUMN recurrence_id CHAR(36) NULL',
+    'ALTER TABLE fluxo_entries ADD COLUMN recurrence_index INT NULL',
+    'ALTER TABLE fluxo_entries ADD UNIQUE KEY uq_fluxo_recurrence_occurrence (recurrence_id, recurrence_index)'
+  ]) {
+    try { await query(statement); } catch (error) {
+      if (!['ER_DUP_FIELDNAME', 'ER_DUP_KEYNAME'].includes(error.code)) throw error;
+    }
+  }
   console.log('Fluxo database ready');
 }
 const dbReady = initDb().catch(error => { console.error('Database initialization failed:', error.message); throw error; });
 
 function userFromRequest(req) { return readSession(req); }
 function userPayload(row) { return { id: row.id, name: row.name, email: row.email, picture: row.picture || '' }; }
-function serializeEntry(row) { return { id: row.id, type: row.type, status: row.status, title: row.title, description: row.description || '', amount: Number(row.amount), date: row.entry_date instanceof Date ? row.entry_date.toISOString().slice(0, 10) : String(row.entry_date).slice(0, 10), category: row.category, method: row.method, notes: row.notes || '' }; }
+function sqlDate(value) {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return value.toISOString().slice(0, 10);
+  const raw = String(value || '');
+  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10);
+  const parsed = new Date(raw);
+  return Number.isNaN(parsed.getTime()) ? raw.slice(0, 10) : parsed.toISOString().slice(0, 10);
+}
+function addFrequency(dateValue, frequency) {
+  const date = new Date(`${sqlDate(dateValue)}T12:00:00Z`);
+  if (frequency === 'semanal') date.setUTCDate(date.getUTCDate() + 7);
+  else if (frequency === 'anual') date.setUTCFullYear(date.getUTCFullYear() + 1);
+  else date.setUTCMonth(date.getUTCMonth() + 1);
+  return date.toISOString().slice(0, 10);
+}
+function validRecurrence(data) {
+  if (!data) return null;
+  const frequency = String(data.frequency || '');
+  if (!['semanal', 'mensal', 'anual'].includes(frequency)) return null;
+  const count = data.count === '' || data.count == null ? null : Number(data.count);
+  const endDate = data.endDate ? String(data.endDate) : null;
+  if (count !== null && (!Number.isInteger(count) || count < 2 || count > 120)) throw new Error('A repetição deve ter entre 2 e 120 ocorrências.');
+  if (endDate && !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) throw new Error('Data final da recorrência inválida.');
+  if (count === null && !endDate) throw new Error('Informe a quantidade ou a data final da recorrência.');
+  return { frequency, count, endDate };
+}
+async function ensureRecurrences(userId) {
+  const recurrences = await query('SELECT r.*, e.type, e.title, e.description, e.amount, e.category, e.method, e.notes FROM fluxo_recurrences r JOIN fluxo_entries e ON e.recurrence_id = r.id AND e.recurrence_index = 1 WHERE r.user_id = ? AND r.active = 1 ORDER BY r.next_date', [userId]);
+  for (const recurrence of recurrences) {
+    let nextDate = sqlDate(recurrence.next_date);
+    let occurrence = Number(recurrence.occurrence_count || 1);
+    while ((!recurrence.end_date || nextDate <= sqlDate(recurrence.end_date)) && (!recurrence.max_occurrences || occurrence < recurrence.max_occurrences)) {
+      const nextIndex = occurrence + 1;
+      const existing = await query('SELECT id FROM fluxo_entries WHERE recurrence_id = ? AND recurrence_index = ? LIMIT 1', [recurrence.id, nextIndex]);
+      if (!existing.length) await query('INSERT IGNORE INTO fluxo_entries (id,user_id,type,status,title,description,amount,entry_date,category,method,notes,recurrence_id,recurrence_index) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', [randomUUID(), userId, recurrence.type, 'pendente', recurrence.title, recurrence.description || '', Number(recurrence.amount), nextDate, recurrence.category, recurrence.method, recurrence.notes || '', recurrence.id, nextIndex]);
+      occurrence = nextIndex;
+      nextDate = addFrequency(nextDate, recurrence.frequency);
+    }
+    const active = (!recurrence.max_occurrences || occurrence < recurrence.max_occurrences) && (!recurrence.end_date || nextDate <= sqlDate(recurrence.end_date));
+    await query('UPDATE fluxo_recurrences SET occurrence_count = ?, next_date = ?, active = ? WHERE id = ? AND user_id = ?', [occurrence, nextDate, active ? 1 : 0, recurrence.id, userId]);
+  }
+}
+function serializeEntry(row) { return { id: row.id, type: row.type, status: row.status, title: row.title, description: row.description || '', amount: Number(row.amount), date: row.entry_date instanceof Date ? row.entry_date.toISOString().slice(0, 10) : String(row.entry_date).slice(0, 10), category: row.category, method: row.method, notes: row.notes || '', recurrenceId: row.recurrence_id || '', recurrenceIndex: row.recurrence_index || null, recurrenceFrequency: row.recurrence_frequency || '', recurrenceEnd: row.recurrence_end || '', recurrenceActive: Boolean(row.recurrence_active) }; }
 function validEmail(email) { return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email); }
 function validEntry(data) { return data && ['pagar', 'receber'].includes(data.type) && Number.isFinite(Number(data.amount)) && Number(data.amount) > 0 && /^\d{4}-\d{2}-\d{2}$/.test(String(data.date || '')) && String(data.title || '').trim().length > 0; }
 async function hashPassword(password) { const salt = randomBytes(16); const derived = await scrypt(String(password), salt, 64); return `scrypt$${salt.toString('hex')}$${Buffer.from(derived).toString('hex')}`; }
@@ -186,16 +250,22 @@ async function handleImportLocal(req, res, body) {
 async function handleEntries(req, res) {
   const user = userFromRequest(req);
   if (!user) return writeJson(res, 401, { error: 'Não autenticado.' });
-  const rows = await query('SELECT id, type, status, title, description, amount, entry_date, category, method, notes FROM fluxo_entries WHERE user_id = ? ORDER BY entry_date DESC, created_at DESC', [user.id]);
+  await ensureRecurrences(user.id);
+  const rows = await query(`SELECT e.id, e.type, e.status, e.title, e.description, e.amount, e.entry_date, e.category, e.method, e.notes, e.recurrence_id, e.recurrence_index, r.frequency AS recurrence_frequency, r.end_date AS recurrence_end, r.active AS recurrence_active FROM fluxo_entries e LEFT JOIN fluxo_recurrences r ON r.id = e.recurrence_id WHERE e.user_id = ? ORDER BY e.entry_date DESC, e.created_at DESC`, [user.id]);
   writeJson(res, 200, { entries: rows.map(serializeEntry) });
 }
 async function handleCreateEntry(req, res, body) {
   const user = userFromRequest(req);
   if (!user) return writeJson(res, 401, { error: 'Não autenticado.' });
   if (!validEntry(body)) return writeJson(res, 400, { error: 'Informe descrição, data e um valor positivo.' });
+  let recurrence = null;
+  try { recurrence = validRecurrence(body.recurrence); } catch (error) { return writeJson(res, 400, { error: error.message }); }
   const id = randomUUID();
-  await query('INSERT INTO fluxo_entries (id, user_id, type, status, title, description, amount, entry_date, category, method, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [id, user.id, body.type, 'pendente', String(body.title).trim().slice(0, 180), String(body.description || '').slice(0, 500), Number(body.amount), body.date, String(body.category || 'Operacional').slice(0, 80), String(body.method || 'Pix').slice(0, 80), String(body.notes || '')]);
-  const rows = await query('SELECT id, type, status, title, description, amount, entry_date, category, method, notes FROM fluxo_entries WHERE id = ? AND user_id = ?', [id, user.id]);
+  const recurrenceId = recurrence ? randomUUID() : null;
+  await query('INSERT INTO fluxo_entries (id, user_id, type, status, title, description, amount, entry_date, category, method, notes, recurrence_id, recurrence_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [id, user.id, body.type, 'pendente', String(body.title).trim().slice(0, 180), String(body.description || '').slice(0, 500), Number(body.amount), body.date, String(body.category || 'Operacional').slice(0, 80), String(body.method || 'Pix').slice(0, 80), String(body.notes || ''), recurrenceId, recurrence ? 1 : null]);
+  if (recurrence) await query('INSERT INTO fluxo_recurrences (id,user_id,frequency,next_date,end_date,max_occurrences,occurrence_count) VALUES (?,?,?,?,?,?,?)', [recurrenceId, user.id, recurrence.frequency, addFrequency(body.date, recurrence.frequency), recurrence.endDate, recurrence.count, 1]);
+  await ensureRecurrences(user.id);
+  const rows = await query('SELECT e.id, e.type, e.status, e.title, e.description, e.amount, e.entry_date, e.category, e.method, e.notes, e.recurrence_id, e.recurrence_index, r.frequency AS recurrence_frequency, r.end_date AS recurrence_end, r.active AS recurrence_active FROM fluxo_entries e LEFT JOIN fluxo_recurrences r ON r.id = e.recurrence_id WHERE e.id = ? AND e.user_id = ?', [id, user.id]);
   writeJson(res, 201, { entry: serializeEntry(rows[0]) });
 }
 async function handleUpdateEntry(req, res, id, body) {
@@ -204,16 +274,32 @@ async function handleUpdateEntry(req, res, id, body) {
   if (body.status && !['pendente', 'pago', 'recebido'].includes(body.status)) return writeJson(res, 400, { error: 'Status inválido.' });
   if (body.type && !['pagar', 'receber'].includes(body.type)) return writeJson(res, 400, { error: 'Tipo inválido.' });
   if (body.amount !== undefined && (!Number.isFinite(Number(body.amount)) || Number(body.amount) <= 0)) return writeJson(res, 400, { error: 'Valor inválido.' });
-  const fields = []; const values = [];
+  if (body.date !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(String(body.date))) return writeJson(res, 400, { error: 'Data inválida.' });
+  const currentRows = await query('SELECT id, recurrence_id, recurrence_index FROM fluxo_entries WHERE id = ? AND user_id = ? LIMIT 1', [id, user.id]);
+  if (!currentRows[0]) return writeJson(res, 404, { error: 'Lançamento não encontrado.' });
+  const fields = []; const values = []; const futureFields = []; const futureValues = [];
   for (const [column, value] of [['type', body.type], ['status', body.status], ['title', body.title], ['description', body.description], ['amount', body.amount], ['entry_date', body.date], ['category', body.category], ['method', body.method], ['notes', body.notes]]) {
-    if (value !== undefined) { fields.push(`${column} = ?`); values.push(column === 'title' ? String(value).trim().slice(0, 180) : value); }
+    if (value !== undefined) {
+      const normalized = column === 'title' ? String(value).trim().slice(0, 180) : value;
+      fields.push(`${column} = ?`); values.push(normalized);
+      if (!['status', 'entry_date'].includes(column)) { futureFields.push(`${column} = ?`); futureValues.push(normalized); }
+    }
   }
   if (!fields.length) return writeJson(res, 400, { error: 'Nenhuma alteração informada.' });
   values.push(id, user.id);
-  const result = await query(`UPDATE fluxo_entries SET ${fields.join(', ')} WHERE id = ? AND user_id = ?`, values);
-  if (!result.affectedRows) return writeJson(res, 404, { error: 'Lançamento não encontrado.' });
-  const rows = await query('SELECT id, type, status, title, description, amount, entry_date, category, method, notes FROM fluxo_entries WHERE id = ? AND user_id = ?', [id, user.id]);
+  await query(`UPDATE fluxo_entries SET ${fields.join(', ')} WHERE id = ? AND user_id = ?`, values);
+  const recurrence = currentRows[0];
+  if (recurrence.recurrence_id && Number(recurrence.recurrence_index) === 1 && futureFields.length) {
+    await query(`UPDATE fluxo_entries SET ${futureFields.join(', ')} WHERE recurrence_id = ? AND recurrence_index > 1 AND status = 'pendente' AND user_id = ?`, [...futureValues, recurrence.recurrence_id, user.id]);
+  }
+  const rows = await query('SELECT e.id, e.type, e.status, e.title, e.description, e.amount, e.entry_date, e.category, e.method, e.notes, e.recurrence_id, e.recurrence_index, r.frequency AS recurrence_frequency, r.end_date AS recurrence_end, r.active AS recurrence_active FROM fluxo_entries e LEFT JOIN fluxo_recurrences r ON r.id = e.recurrence_id WHERE e.id = ? AND e.user_id = ?', [id, user.id]);
   writeJson(res, 200, { entry: serializeEntry(rows[0]) });
+}
+async function handleCancelRecurrence(req, res, id) {
+  const user = userFromRequest(req); if (!user) return writeJson(res, 401, { error: 'Não autenticado.' });
+  const result = await query('UPDATE fluxo_recurrences SET active = 0 WHERE id = ? AND user_id = ?', [id, user.id]);
+  if (!result.affectedRows) return writeJson(res, 404, { error: 'Recorrência não encontrada.' });
+  writeJson(res, 200, { ok: true });
 }
 async function handleDeleteEntry(req, res, id) {
   const user = userFromRequest(req);
@@ -278,6 +364,8 @@ async function handleRequest(req, res) {
   if (pathname === '/api/auth/import-local' && req.method === 'POST') { await dbReady; return handleImportLocal(req, res, await parseBody(req)); }
   if (pathname === '/api/entries' && req.method === 'GET') { await dbReady; return handleEntries(req, res); }
   if (pathname === '/api/entries' && req.method === 'POST') { await dbReady; return handleCreateEntry(req, res, await parseBody(req)); }
+  const recurrenceMatch = pathname.match(/^\/api\/recurrences\/([a-f0-9-]{36})$/i);
+  if (recurrenceMatch && req.method === 'DELETE') { await dbReady; return handleCancelRecurrence(req, res, recurrenceMatch[1]); }
   const entryMatch = pathname.match(/^\/api\/entries\/([a-f0-9-]{36})$/i);
   if (entryMatch && req.method === 'PATCH') { await dbReady; return handleUpdateEntry(req, res, entryMatch[1], await parseBody(req)); }
   if (entryMatch && req.method === 'DELETE') { await dbReady; return handleDeleteEntry(req, res, entryMatch[1]); }
